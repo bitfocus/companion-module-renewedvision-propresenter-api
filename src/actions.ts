@@ -145,7 +145,7 @@ export function GetActions(instance: InstanceBaseExt<DeviceConfig>): CompanionAc
 			},
 			learn: async (actionEvent) => {
 				const focusedAudioPlaylist: RequestAndResponseJSONValue = await instance.ProPresenter.audioGetPlaylistFocused()
-				if (focusedAudioPlaylist.data.uuid as string) {
+				if (focusedAudioPlaylist.ok && focusedAudioPlaylist.data?.uuid) {
 					return {
 						...actionEvent.options,
 						audio_playlist_id: focusedAudioPlaylist.data.uuid,
@@ -217,7 +217,7 @@ export function GetActions(instance: InstanceBaseExt<DeviceConfig>): CompanionAc
 			},
 			learn: async (actionEvent) => {
 				const focusedPresentation: RequestAndResponseJSONValue = await instance.ProPresenter.presentationFocusedGet()
-				if (focusedPresentation.data.uuid as string) {
+				if (focusedPresentation.ok && focusedPresentation.data?.uuid) {
 					return {
 						...actionEvent.options,
 						presentation_id: focusedPresentation.data.uuid,
@@ -382,7 +382,7 @@ export function GetActions(instance: InstanceBaseExt<DeviceConfig>): CompanionAc
 			},
 			learn: async (actionEvent) => {
 				const focusedMediaPlaylist: RequestAndResponseJSONValue = await instance.ProPresenter.mediaPlaylistFocusedGet()
-				if (focusedMediaPlaylist.data.uuid as string) {
+				if (focusedMediaPlaylist.ok && focusedMediaPlaylist.data?.uuid) {
 					return {
 						...actionEvent.options,
 						media_playlist_id: focusedMediaPlaylist.data.uuid,
@@ -522,10 +522,10 @@ export function GetActions(instance: InstanceBaseExt<DeviceConfig>): CompanionAc
 			},
 			learn: async (actionEvent) => {
 				const focusedPlaylist: RequestAndResponseJSONValue = await instance.ProPresenter.playlistFocusedGet()
-				if (focusedPlaylist.data.item.index as string) {
+				if (focusedPlaylist.ok && focusedPlaylist.data?.item?.index !== undefined) {
 					return {
 						...actionEvent.options,
-						index: focusedPlaylist.data.item.index,
+						index: focusedPlaylist.data.item?.index,
 					}
 				} else {
 					return undefined
@@ -570,10 +570,10 @@ export function GetActions(instance: InstanceBaseExt<DeviceConfig>): CompanionAc
 			},
 			learn: async (actionEvent) => {
 				const focusedPlaylist: RequestAndResponseJSONValue = await instance.ProPresenter.playlistFocusedGet()
-				if (focusedPlaylist.data.item.index as string) {
+				if (focusedPlaylist.ok && focusedPlaylist.data?.item?.index !== undefined) {
 					return {
 						...actionEvent.options,
-						index: focusedPlaylist.data.item.index,
+						index: focusedPlaylist.data.item?.index,
 					}
 				} else {
 					return undefined
@@ -616,11 +616,11 @@ export function GetActions(instance: InstanceBaseExt<DeviceConfig>): CompanionAc
 			},
 			learn: async (actionEvent) => {
 				const focusedPlaylist: RequestAndResponseJSONValue = await instance.ProPresenter.playlistFocusedGet()
-				if (focusedPlaylist.data.playlist.uuid as string) {
+				if (focusedPlaylist.ok && focusedPlaylist.data?.playlist?.uuid) {
 					return {
 						...actionEvent.options,
 						playlist_id: focusedPlaylist.data.playlist.uuid,
-						index: focusedPlaylist.data.item.index,
+						index: focusedPlaylist.data.item?.index,
 					}
 				} else {
 					return undefined
@@ -825,7 +825,7 @@ export function GetActions(instance: InstanceBaseExt<DeviceConfig>): CompanionAc
 			},
 			learn: async (actionEvent) => {
 				const focusedPresentation: RequestAndResponseJSONValue = await instance.ProPresenter.presentationFocusedGet()
-				if (focusedPresentation.data.uuid as string) {
+				if (focusedPresentation.ok && focusedPresentation.data?.uuid) {
 					return {
 						...actionEvent.options,
 						presentation_uuid: focusedPresentation.data.uuid,
