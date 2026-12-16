@@ -60,6 +60,10 @@ const emptyPropresenterStateStore: ProPresenterStateStore = {
 	activePresentationData: null,
 }
 
+// If no status update (ProPresenter sends timer/system_time every second) arrives for this long while the status
+// connection is "connected", the watchdog flags the connection as lost.
+const STATUS_STALE_TIMEOUT_MS = 10000
+
 class ModuleInstance extends InstanceBase<DeviceConfig> {
 	public midi_input?: Input // Set up a new Midi input. This will be used to listen for MIDI messages (Note-On messages) that will be used to trigger Companion buttons.
 	public midi_available: boolean = true // This will be set to false if the Midi input fails to initialise (e.g. on some computers that don't have MIDI drivers installed)
@@ -106,6 +110,12 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 	private timeSinceLastStatusUpdateIntervalId: ReturnType<typeof setInterval> | null = null
 	private videoInputsAndGroupsPollIntervalId: ReturnType<typeof setInterval> | null = null
 	private timeOfLastStatusUpdate: number = 0 // A timestamp (in ms since epoch) of the last time that ProPresenter sent a timer/system_time status update.
+	private timeOfLastOkStatusFromSystemTime: number = 0 // Throttles updateStatus(Ok) from systemTimeUpdated (kept separate from timeOfLastStatusUpdate so the watchdog variable stays accurate)
+	private statusConnectionIsConnected: boolean = false // Tracks the persistent status connection (used to pause polling and arm the stale-connection watchdog)
+	private statusConnectionStale: boolean = false // Set by the watchdog when no status update has arrived for STATUS_STALE_TIMEOUT_MS while "connected"
+	private connectedHandlerRun: number = 0 // Incremented for each statusConnectionConnected; an older (superseded) run stops early
+	private videoInputsAndGroupsPollInFlight: boolean = false // Prevents overlapping polls when ProPresenter responds slowly
+	private activePresentationUpdateSeq: number = 0 // Used to discard out-of-order results in activePresentationUpdated
 	public lastVideoInputJSON: string = '' // Used for checking if video inputs has changed each time it's polled (TODO: consider removing one day when api supports chunked /v1/video_inputs and "everyone" is running versions that support it)
 	public lastGlobalGroupsJSON: string = '' // Used for checking if global groups have changed each time it's polled (TODO: consider removing one day when api supports chunked /v1/groups and "everyone" is running versions that support it)
 
@@ -161,16 +171,44 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 		)
 	}
 
+	private readonly uncaughtExceptionHandler = (error: Error) => {
+		this.log('error', 'Uncaught exception (module will restart): ' + error.stack)
+		process.exit(1)
+	}
+
+	// Wraps a status/event callback so that (a) a throw or rejected promise is logged instead of becoming an
+	// unhandledRejection that kills (and restarts) the whole module process, and (b) callbacks from a superseded
+	// ProPresenter instance (after host/port/timeout changed) are ignored instead of overwriting current state.
+	private guardCallback<T extends unknown[]>(
+		name: string,
+		owner: unknown,
+		callback: (...args: T) => unknown
+	): (...args: T) => void {
+		return (...args: T) => {
+			if (owner !== this.ProPresenter) return // Stale instance - ignore
+			const logError = (error: unknown) => {
+				this.log(
+					'error',
+					`Error in ${name} (ignored, module keeps running): ` + (error instanceof Error ? error.stack : String(error))
+				)
+			}
+			try {
+				const result = callback(...args)
+				if (result instanceof Promise) result.catch(logError)
+			} catch (error) {
+				logError(error)
+			}
+		}
+	}
+
 	public async init(config: DeviceConfig): Promise<void> {
 		this.log('debug', 'Midi input: ' + JSON.stringify(this.midi_input)) // This will show the Midi input object in the debug log (Logged in case some computers fail to create one)
 
 		// Always log a clear message for an uncaughtException before letting the module crash and restart as normal.
 		// Unlike unhandledRejection, resuming after uncaughtException is unsafe (the exception may have interrupted
 		// something mid-operation) - so this is not gated by config and does not attempt to swallow/recover.
-		process.on('uncaughtException', (error) => {
-			this.log('error', 'Uncaught exception (module will restart): ' + error.stack)
-			process.exit(1)
-		})
+		process.removeListener('uncaughtException', this.uncaughtExceptionHandler)
+		process.on('uncaughtException', this.uncaughtExceptionHandler)
 
 		this.updateStatus(InstanceStatus.Connecting) // The ProPresenter object will be used to establish a persistant status feedback connection later and update the InstanceStatus within configUpdated() below
 		await this.configUpdated(config)
@@ -212,6 +250,14 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 		}
 
 		process.removeListener('unhandledRejection', this.unhandledRejectionHandler)
+		process.removeListener('uncaughtException', this.uncaughtExceptionHandler)
+
+		// Detach from the ProPresenter instance so its (library-owned) retry loop can no longer drive this module
+		if (this.ProPresenter) {
+			this.ProPresenter.removeAllListeners?.()
+			this.ProPresenter = null
+		}
+		this.statusConnectionIsConnected = false
 	}
 
 	public async configUpdated(config: DeviceConfig) {
@@ -287,48 +333,79 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 				this.ProPresenter.timeout !== this.config.timeout
 
 			if (connectionSettingsChanged) {
-				this.ProPresenter = new ProPresenter(this.config.host, this.config.port, this.config.timeout) // This object is our "API manager" that handles all the network calls for us
+				// Detach the previous instance (if any): its retry loop keeps running inside the library, but all of its
+				// callbacks/events are ignored from now on (see guardCallback)
+				if (this.ProPresenter) {
+					this.ProPresenter.removeAllListeners?.()
+				}
+				this.statusConnectionIsConnected = false
+				const proPresenter = new ProPresenter(this.config.host, this.config.port, this.config.timeout) // This object is our "API manager" that handles all the network calls for us
+				this.ProPresenter = proPresenter
+
+				// Status callbacks - each wrapped so an unexpected response can't crash the module (see guardCallback)
+				const statusCallbacks: { [endpoint: string]: (statusJSONObject: StatusUpdateJSON) => unknown } = {
+					'status/slide': this.statusSlideUpdated,
+					timers: this.timersUpdate,
+					'timers/current': this.timersCurrentUpdated,
+					'presentation/slide_index': this.presentationSlideIndexUpdate,
+					'announcement/slide_index': this.announcementSlideIndexUpdated,
+					'playlist/active': this.activePlaylistUpdated,
+					'playlist/focused': this.focusedPlaylistUpdated,
+					'presentation/focused': this.focusedPresentationUpdated,
+					'presentation/active': this.activePresentationUpdated, // The doco for /v1/status/updates mentions presentation/current as a permitted streaming endpoint - but it's a hyperlink that actually links to presentation/active (I tested and either works - but I'm using the one that is linked to).
+					'look/current': this.activeLookUpdated,
+					looks: this.looksUpdated,
+					macros: this.macrosUpdated,
+					props: this.propsUpdated,
+					'stage/layout_map': this.stageScreensUpdated,
+					'stage/layouts': this.stageScreenLayoutsUpdated,
+					'stage/message': this.stageMessageUpdated,
+					messages: this.messagesUpdated,
+					'status/audience_screens': this.screenStatusUpdated,
+					'status/stage_screens': this.screenStatusUpdated,
+					'status/layers': this.layersStatusUpdated,
+					'timer/video_countdown': this.videoCountdownTimerUpdated,
+					'transport/presentation/current': this.transportLayerUpdated,
+					'transport/announcement/current': this.transportLayerUpdated,
+					'transport/audio/current': this.transportLayerUpdated,
+					'transport/audio/time': this.transportAudioTime,
+					'timer/system_time': this.systemTimeUpdated,
+					'capture/status': this.captureStatusUpdated,
+				}
+				const guardedStatusCallbacks: { [endpoint: string]: (statusJSONObject: StatusUpdateJSON) => void } = {}
+				for (const [endpoint, callback] of Object.entries(statusCallbacks)) {
+					guardedStatusCallbacks[endpoint] = this.guardCallback(`status callback '${endpoint}'`, proPresenter, callback)
+				}
 
 				// Register callbacks for live updates to various status'
-				this.ProPresenter.registerCallbacksForStatusUpdates(
-					{
-						'status/slide': this.statusSlideUpdated,
-						timers: this.timersUpdate,
-						'timers/current': this.timersCurrentUpdated,
-						'presentation/slide_index': this.presentationSlideIndexUpdate,
-						'announcement/slide_index': this.announcementSlideIndexUpdated,
-						'playlist/active': this.activePlaylistUpdated,
-						'playlist/focused': this.focusedPlaylistUpdated,
-						'presentation/focused': this.focusedPresentationUpdated,
-						'presentation/active': this.activePresentationUpdated, // The doco for /v1/status/updates mentions presentation/current as a permitted streaming endpoint - but it's a hyperlink that actually links to presentation/active (I tested and either works - but I'm using the one that is linked to).
-						'look/current': this.activeLookUpdated,
-						looks: this.looksUpdated,
-						macros: this.macrosUpdated,
-						props: this.propsUpdated,
-						'stage/layout_map': this.stageScreensUpdated,
-						'stage/layouts': this.stageScreenLayoutsUpdated,
-						'stage/message': this.stageMessageUpdated,
-						messages: this.messagesUpdated,
-						'status/audience_screens': this.screenStatusUpdated,
-						'status/stage_screens': this.screenStatusUpdated,
-						'status/layers': this.layersStatusUpdated,
-						'timer/video_countdown': this.videoCountdownTimerUpdated,
-						'transport/presentation/current': this.transportLayerUpdated,
-						'transport/announcement/current': this.transportLayerUpdated,
-						'transport/audio/current': this.transportLayerUpdated,
-						'transport/audio/time': this.transportAudioTime,
-						'timer/system_time': this.systemTimeUpdated,
-						'capture/status': this.captureStatusUpdated,
-					},
-					2000
-				)
+				proPresenter.registerCallbacksForStatusUpdates(guardedStatusCallbacks, 2000)
 
 				// This is a freshly constructed instance, so it's guaranteed to have no listeners yet - no need to
 				// removeListener() first (unlike the MIDI input listener above, this object is never reused).
-				this.ProPresenter.on('requestNotOK', this.handleProPresenterRequestNotOK)
-				this.ProPresenter.on('statusConnectionDisconnected', this.handleProPresenterStatusConnectionDisconnected)
-				this.ProPresenter.on('statusConnectionError', this.handleProPresenterStatusConnectionError)
-				this.ProPresenter.on('statusConnectionConnected', this.handleProPresenterStatusConnectionConnected)
+				proPresenter.on(
+					'requestNotOK',
+					this.guardCallback('requestNotOK', proPresenter, this.handleProPresenterRequestNotOK)
+				)
+				proPresenter.on(
+					'statusConnectionDisconnected',
+					this.guardCallback(
+						'statusConnectionDisconnected',
+						proPresenter,
+						this.handleProPresenterStatusConnectionDisconnected
+					)
+				)
+				proPresenter.on(
+					'statusConnectionError',
+					this.guardCallback('statusConnectionError', proPresenter, this.handleProPresenterStatusConnectionError)
+				)
+				proPresenter.on(
+					'statusConnectionConnected',
+					this.guardCallback(
+						'statusConnectionConnected',
+						proPresenter,
+						this.handleProPresenterStatusConnectionConnected
+					)
+				)
 			}
 
 			this.initVariables() // Define the static "base" variables and dynamic variables based on ProPresenter state. (This function will be called many more times as the module gathers status data from ProPresenter and also get status updates)
@@ -361,17 +438,26 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 
 	// Update status of module, based on the ProPresenter object's persistent status connection (The ProPresenter object will emit Connected/Disconnected/Error messages about the status connection)
 	private readonly handleProPresenterStatusConnectionDisconnected = () => {
+		this.statusConnectionIsConnected = false
 		this.updateStatus(InstanceStatus.Disconnected)
 	}
 
 	// Update status of module, based on the ProPresenter object's persistent status connection (The ProPresenter object will emit Connected/Disconnected/Error messages about the status connection)
 	private readonly handleProPresenterStatusConnectionError = () => {
+		this.statusConnectionIsConnected = false
 		this.updateStatus(InstanceStatus.UnknownError)
 	}
 
 	private readonly handleProPresenterStatusConnectionConnected = async () => {
 		// Update status of module, based on the ProPresenter object's persistent status connection (The ProPresenter object will emit Connected/Disconnected/Error messages about the status connection)
 		this.updateStatus(InstanceStatus.Ok)
+		this.statusConnectionIsConnected = true
+		this.statusConnectionStale = false
+		this.timeOfLastStatusUpdate = Date.now() // Give the watchdog a fresh baseline for this connection
+
+		// If the connection flaps, a newer run of this handler supersedes an older one that is still awaiting requests
+		const thisRun = ++this.connectedHandlerRun
+		const superseded = () => thisRun !== this.connectedHandlerRun
 
 		// Before calling initVariables(), calls setVariableDefinitions(), first make some requests to ProPresenter to get initial state that will be used for dynamic actions and variables
 		this.log('debug', 'Query ProPresenter Initial State')
@@ -381,7 +467,7 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 		// If we got an ok response, construct a statusJSONObject and call the callback for timersUpdate()
 		if (timersResult.ok) {
 			const timersJSONObject: StatusUpdateJSON = {
-				url: 'looks',
+				url: 'timers',
 				data: timersResult.data,
 			}
 			this.timersUpdate(timersJSONObject) // This will update the local cache state for the timer definitions & call initVariables() and initActions() - which are both rate limited and coalesced.
@@ -511,7 +597,7 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 		if (transportAnnouncementLayerStatus.ok) {
 			const transportAnnouncementLayerStatusJSONObject: StatusUpdateJSON = {
 				url: '/v1/transport/announcement/current',
-				data: transportPresentationLayerStatus.data,
+				data: transportAnnouncementLayerStatus.data,
 			}
 			this.transportLayerUpdated(transportAnnouncementLayerStatusJSONObject)
 		}
@@ -523,10 +609,12 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 		if (transportAudioLayerStatus.ok) {
 			const transportAudioLayerStatusJSONObject: StatusUpdateJSON = {
 				url: '/v1/transport/audio/current',
-				data: transportPresentationLayerStatus.data,
+				data: transportAudioLayerStatus.data,
 			}
 			this.transportLayerUpdated(transportAudioLayerStatusJSONObject)
 		}
+
+		if (superseded()) return // A newer connection has started its own initial-state query
 
 		// We have gathered initial state required to set these up:
 		this.initPresets()
@@ -538,7 +626,25 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 			clearInterval(this.timeSinceLastStatusUpdateIntervalId)
 		}
 		this.timeSinceLastStatusUpdateIntervalId = setInterval(() => {
-			SetVariableValues(this, { time_since_last_status_update: (Date.now() - this.timeOfLastStatusUpdate) / 1000 })
+			const msSinceLastStatusUpdate = Date.now() - this.timeOfLastStatusUpdate
+			SetVariableValues(this, { time_since_last_status_update: msSinceLastStatusUpdate / 1000 })
+
+			// ProPresenter sends timer/system_time every second. If nothing arrives for a while although the status
+			// connection is nominally "connected", the connection has silently died (eg network drop, ProPresenter
+			// frozen, sleeping computer). The library has no read timeout after the first chunk, so it may not notice
+			// for minutes - at least show the real state instead of a misleading green "Ok".
+			if (
+				this.statusConnectionIsConnected &&
+				!this.statusConnectionStale &&
+				msSinceLastStatusUpdate > STATUS_STALE_TIMEOUT_MS
+			) {
+				this.statusConnectionStale = true
+				this.log(
+					'warn',
+					`No status update from ProPresenter for ${Math.round(msSinceLastStatusUpdate / 1000)}s - connection appears to be lost`
+				)
+				this.updateStatus(InstanceStatus.ConnectionFailure, 'No status updates from ProPresenter')
+			}
 		}, 1000)
 
 		// TODO: consider removing one day when api supports chunked video_inputs and groups requests, and "everyone" is running versions that support it
@@ -547,7 +653,13 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 			clearInterval(this.videoInputsAndGroupsPollIntervalId)
 		}
 		this.videoInputsAndGroupsPollIntervalId = setInterval(() => {
-			this.ProPresenter.videoInputsGet().then((videoInputsResult: RequestAndResponseJSONValue) => {
+			// Don't poll while disconnected, and don't pile up requests when ProPresenter responds slowly
+			if (!this.statusConnectionIsConnected || this.statusConnectionStale || this.videoInputsAndGroupsPollInFlight)
+				return
+			this.videoInputsAndGroupsPollInFlight = true
+			const proPresenter = this.ProPresenter
+			const logPollError = (error: unknown) => this.log('debug', 'Polling video inputs/groups failed: ' + error)
+			const videoInputsPoll = proPresenter.videoInputsGet().then((videoInputsResult: RequestAndResponseJSONValue) => {
 				if (videoInputsResult.ok) {
 					const currentVideoInputJSON: string = JSON.stringify(videoInputsResult.data)
 					if (currentVideoInputJSON != this.lastVideoInputJSON) {
@@ -565,7 +677,7 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 					}
 				}
 			})
-			this.ProPresenter.groupsGet().then((globalGroupsResult: RequestAndResponseJSONValue) => {
+			const groupsPoll = proPresenter.groupsGet().then((globalGroupsResult: RequestAndResponseJSONValue) => {
 				if (globalGroupsResult.ok) {
 					const currentGlobalGroupsJSON: string = JSON.stringify(globalGroupsResult.data)
 					if (currentGlobalGroupsJSON != this.lastGlobalGroupsJSON) {
@@ -583,6 +695,9 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 					}
 				}
 			})
+			Promise.allSettled([videoInputsPoll.catch(logPollError), groupsPoll.catch(logPollError)]).finally(() => {
+				this.videoInputsAndGroupsPollInFlight = false
+			})
 		}, 3000)
 	}
 
@@ -593,9 +708,17 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 	// We get the system time sent every second from ProPresenter there is a live/working status connection.
 	// Automatically update the module status to "OK" - but wait 5 seconds to give a bit more time for previous action errors to get user attention
 	systemTimeUpdated = (statusJSONObject: StatusUpdateJSON) => {
-		if (Date.now() - this.timeOfLastStatusUpdate >= 5000) {
+		const now = Date.now()
+		this.timeOfLastStatusUpdate = now // Always record the latest update, so time_since_last_status_update stays accurate (~0-1s while connected)
+		if (this.statusConnectionStale) {
+			// Updates are flowing again after the watchdog flagged the connection as lost
+			this.statusConnectionStale = false
+			this.log('info', 'Status updates from ProPresenter resumed')
 			this.updateStatus(InstanceStatus.Ok)
-			this.timeOfLastStatusUpdate = Date.now()
+			this.timeOfLastOkStatusFromSystemTime = now
+		} else if (now - this.timeOfLastOkStatusFromSystemTime >= 5000) {
+			this.updateStatus(InstanceStatus.Ok)
+			this.timeOfLastOkStatusFromSystemTime = now
 		}
 		if (this.config.exta_debug_logs) {
 			this.log('debug', 'System time: ' + statusJSONObject.data)
@@ -995,6 +1118,7 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 
 	activePresentationUpdated = async (statusJSONObject: StatusUpdateJSON) => {
 		this.log('debug', 'activePresentationUpdated: ' + JSON.stringify(statusJSONObject))
+		const thisUpdate = ++this.activePresentationUpdateSeq // Used below to drop results if a newer update arrived meanwhile
 
 		if (!statusJSONObject.data) {
 			// activePresentationUpdated missing data object
@@ -1015,9 +1139,9 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 		if (statusJSONObject.data.presentation) {
 			// ProPresenter can return a null presentation when no presentation is active
 			SetVariableValues(this, {
-				active_presentation_index: statusJSONObject.data.presentation.id.index, // Note that this requires later versions of ProPresenter
-				active_presentation_name: statusJSONObject.data.presentation.id.name,
-				active_presentation_uuid: statusJSONObject.data.presentation.id.uuid,
+				active_presentation_index: statusJSONObject.data.presentation.id?.index ?? '', // Note that this requires later versions of ProPresenter
+				active_presentation_name: statusJSONObject.data.presentation.id?.name ?? '',
+				active_presentation_uuid: statusJSONObject.data.presentation.id?.uuid ?? '',
 			})
 
 			// The ProPresenter API doesn't return the total number of slides, we have to figure this out based on current arrangement and group slide counts
@@ -1029,6 +1153,13 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 			// determined and slides enumerated (respects both playlist-selected arrangements and, for library-triggered
 			// presentations, the library-default arrangement).
 			const activePlaylistResponse: RequestAndResponseJSONValue = await this.ProPresenter.playlistActiveGet()
+			if (thisUpdate !== this.activePresentationUpdateSeq) {
+				this.log(
+					'debug',
+					'activePresentationUpdated: newer presentation update arrived meanwhile - discarding this one'
+				)
+				return
+			}
 			if (activePlaylistResponse.ok) {
 				this.log('debug', 'Polled activePlaylist: ' + JSON.stringify(activePlaylistResponse.data))
 
@@ -1117,12 +1248,13 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 				const activePlaylistItemsResponse: RequestAndResponseJSONValue = await this.ProPresenter.playlistPlaylistIdGet(
 					statusJSONObject.data.presentation.playlist.uuid
 				)
-				if (activePlaylistItemsResponse.ok) {
+				const activePlaylistItems: any = activePlaylistItemsResponse.ok
+					? activePlaylistItemsResponse.data?.items
+					: undefined
+				if (Array.isArray(activePlaylistItems)) {
 					SetVariableValues(this, {
-						active_presentation_playlist_json: JSON.stringify(activePlaylistItemsResponse.data.items),
-						active_presentation_playlist_item_names: activePlaylistItemsResponse.data.items.map(
-							(a: { id: { name: string } }) => a.id.name
-						),
+						active_presentation_playlist_json: JSON.stringify(activePlaylistItems),
+						active_presentation_playlist_item_names: (activePlaylistItems as any).map((a: any) => a?.id?.name ?? ''),
 					})
 				}
 			} else {
@@ -1222,14 +1354,15 @@ class ModuleInstance extends InstanceBase<DeviceConfig> {
 				statusJSONObject.data.playlist.uuid
 			)
 			this.log('debug', 'focusedPlaylistItems: ' + JSON.stringify(focusedPlaylistItemsResponse))
-			if (focusedPlaylistItemsResponse.ok) {
+			const focusedPlaylistItems: any = focusedPlaylistItemsResponse.ok
+				? focusedPlaylistItemsResponse.data?.items
+				: undefined
+			if (Array.isArray(focusedPlaylistItems)) {
 				SetVariableValues(this, {
-					focused_playlist_items_json: JSON.stringify(focusedPlaylistItemsResponse.data.items),
+					focused_playlist_items_json: JSON.stringify(focusedPlaylistItems),
 				})
 				SetVariableValues(this, {
-					focused_playlist_item_names: focusedPlaylistItemsResponse.data.items.map(
-						(a: { id: { name: string } }) => a.id.name
-					),
+					focused_playlist_item_names: (focusedPlaylistItems as any).map((a: any) => a?.id?.name ?? ''),
 				})
 			} else {
 				this.log(
